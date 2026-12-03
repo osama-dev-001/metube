@@ -3,6 +3,7 @@ export interface Download {
   id: string;
   title: string;
   url: string;
+  entry_key?: string;
   download_type: string;
   codec?: string;
   quality: string;

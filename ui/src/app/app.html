@@ -116,6 +116,15 @@
                 Subscribing...
               </button>
             } @else {
+              @if (downloadType === 'video') {
+                <button class="btn btn-outline-primary btn-lg px-3" type="button"
+                  (click)="previewDownload()"
+                  [disabled]="downloads.loading || !addUrl?.trim()"
+                  aria-label="Preview video details and quality sizes before downloading"
+                  title="Preview quality/size before downloading">
+                  <fa-icon [icon]="faEye" class="me-1" />Preview
+                </button>
+              }
               <button class="btn btn-primary btn-lg px-4" type="submit"
                 (click)="addDownload()"
                 [disabled]="downloads.loading">

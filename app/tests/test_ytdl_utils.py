@@ -74,6 +74,9 @@ from ytdl import (
     Download,
     DownloadInfo,
     MusicMetadataPreProcessor,
+    _ClipProgressArmer,
+    _ClipProgressReporter,
+    _parse_ffmpeg_progress,
     _compact_persisted_entry,
     _convert_srt_to_txt_file,
     _AlbumArtistPostProcessor,
@@ -465,6 +468,177 @@ class ProgressThrottleTests(unittest.TestCase):
         statuses = [item.get("status") for item in forwarded]
         self.assertIn("finished", statuses)
         self.assertIn("error", statuses)
+
+
+def _ffmpeg_block(out_time_us, total_size, speed="1.5x", progress="continue"):
+    return (
+        "frame=0\nfps=0.00\nstream_0_0_q=-1.0\nbitrate=N/A\n"
+        f"total_size={total_size}\nout_time_us={out_time_us}\nout_time_ms={out_time_us}\n"
+        "out_time=00:00:00.000000\ndup_frames=0\ndrop_frames=0\n"
+        f"speed={speed}\nprogress={progress}\n"
+    )
+
+
+class ParseFfmpegProgressTests(unittest.TestCase):
+    def test_returns_last_complete_block_ignoring_fragments(self):
+        text = (
+            "ime_us=1000\n"  # tail cut mid-line
+            + _ffmpeg_block(2_000_000, 100)
+            + _ffmpeg_block(3_000_000, 200)
+            + "frame=9\ntotal_size=999\nout_ti"  # next block still being written
+        )
+        block = _parse_ffmpeg_progress(text)
+        self.assertEqual(block["out_time_us"], "3000000")
+        self.assertEqual(block["total_size"], "200")
+        self.assertEqual(block["progress"], "continue")
+
+    def test_no_complete_block(self):
+        self.assertIsNone(_parse_ffmpeg_progress(""))
+        self.assertIsNone(_parse_ffmpeg_progress("frame=1\ntotal_size=10\n"))
+
+
+class ClipProgressReporterTests(unittest.TestCase):
+    def setUp(self):
+        self.emitted = []
+        self.reporter = _ClipProgressReporter(self.emitted.append)
+        self.addCleanup(self.reporter.close)
+
+    def _status(self, *block_args, now, **block_kwargs):
+        report = _parse_ffmpeg_progress(_ffmpeg_block(*block_args, **block_kwargs))
+        return self.reporter._to_status(report, now)
+
+    def test_install_adds_progress_to_first_input(self):
+        params = {}
+        self.assertTrue(self.reporter.install(params))
+        self.assertEqual(
+            params["external_downloader_args"],
+            {"ffmpeg_i1": ["-progress", "file:" + self.reporter.path]},
+        )
+
+    def test_install_carries_user_all_inputs_args_into_first_input(self):
+        params = {"external_downloader_args": {"ffmpeg_i": ["-rw_timeout", "5"], "ffmpeg_o": ["-x"]}}
+        self.assertTrue(self.reporter.install(params))
+        args = params["external_downloader_args"]
+        self.assertEqual(args["ffmpeg_i1"], ["-rw_timeout", "5", "-progress", "file:" + self.reporter.path])
+        self.assertEqual(args["ffmpeg_i"], ["-rw_timeout", "5"])
+        self.assertEqual(args["ffmpeg_o"], ["-x"])
+
+    def test_install_appends_to_user_first_input_args(self):
+        params = {"external_downloader_args": {"ffmpeg_i1": ["-a"], "ffmpeg_i": ["-b"]}}
+        self.assertTrue(self.reporter.install(params))
+        self.assertEqual(
+            params["external_downloader_args"]["ffmpeg_i1"],
+            ["-a", "-progress", "file:" + self.reporter.path],
+        )
+
+    def test_install_leaves_legacy_list_form_alone(self):
+        params = {"external_downloader_args": ["-legacy"]}
+        self.assertFalse(self.reporter.install(params))
+        self.assertEqual(params["external_downloader_args"], ["-legacy"])
+
+    def test_status_reports_position_within_clip(self):
+        self.reporter.arm({"section_start": 100.0, "section_end": 400.0})
+        first = self._status(30_000_000, 1_000, now=10.0)
+        status = self._status(60_000_000, 2_000, now=20.0)
+
+        # 60s of a 300s clip -> 20%, regardless of bytes.
+        self.assertAlmostEqual(status["downloaded_bytes"] / status["total_bytes_estimate"], 0.2)
+        self.assertEqual(status["status"], "downloading")
+        self.assertAlmostEqual(status["speed"], 100.0)  # 1000 bytes over 10s
+        self.assertEqual(status["eta"], 80)  # 240s left at 3 clip-seconds per second
+        # First tick has no window yet, so ETA falls back to ffmpeg's "1.5x".
+        self.assertIsNone(first["speed"])
+        self.assertEqual(first["eta"], 180)
+
+    def test_open_ended_clip_uses_duration(self):
+        self.reporter.arm({"section_start": 100.0, "section_end": None, "duration": 400.0})
+        status = self._status(150_000_000, 500, now=1.0)
+        self.assertAlmostEqual(status["downloaded_bytes"] / status["total_bytes_estimate"], 0.5)
+
+    def test_unknown_length_end_report_and_na_values_emit_nothing(self):
+        self.reporter.arm({"section_start": 5.0})
+        self.assertIsNone(self._status(1_000_000, 10, now=1.0))
+        self.reporter.arm({"section_start": 0, "section_end": 60.0})
+        self.assertIsNone(self._status(1_000_000, 10, progress="end", now=1.0))
+        self.assertIsNone(self._status("N/A", "N/A", now=1.0))
+
+    def test_never_reports_complete_before_ffmpeg_exits(self):
+        self.reporter.arm({"section_start": 0, "section_end": 60.0})
+        status = self._status(61_000_000, 1_000, now=1.0)
+        self.assertLess(status["downloaded_bytes"] / status["total_bytes_estimate"], 1.0)
+
+    def test_poll_reads_report_file_only_while_armed(self):
+        self.reporter.arm({"section_start": 0, "section_end": 100.0})
+        with open(self.reporter.path, "w") as f:
+            f.write(_ffmpeg_block(25_000_000, 400))
+        self.reporter._poll()
+        self.assertEqual(len(self.emitted), 1)
+        self.assertAlmostEqual(self.emitted[0]["downloaded_bytes"] / self.emitted[0]["total_bytes_estimate"], 0.25)
+
+        self.reporter.on_status({"status": "finished"})
+        self.reporter._poll()
+        self.assertEqual(len(self.emitted), 1)
+
+    def test_arm_discards_previous_entrys_report(self):
+        with open(self.reporter.path, "w") as f:
+            f.write(_ffmpeg_block(25_000_000, 400))
+        self.reporter.arm({"section_start": 0, "section_end": 100.0})
+        self.reporter._poll()
+        self.assertEqual(self.emitted, [])
+
+    def test_close_removes_report_file(self):
+        self.reporter.start()
+        self.reporter.close()
+        self.assertFalse(os.path.exists(self.reporter.path))
+
+    def test_armer_passes_info_through(self):
+        armer = _ClipProgressArmer(None, self.reporter)
+        info = {"section_start": 0, "section_end": 10.0}
+        self.assertEqual(armer.run(info), ([], info))
+        self.assertEqual(self.reporter._clip_seconds, 10.0)
+
+
+class ClipProgressWiringTests(unittest.TestCase):
+    def _run_download(self, clip_start=None, clip_end=None):
+        dl = _make_test_download()
+        dl.info.clip_start = clip_start
+        dl.info.clip_end = clip_end
+        events = []
+        dl.status_queue = types.SimpleNamespace(put=events.append)
+        fake_ydl = MagicMock()
+        fake_ydl.download.return_value = 0
+        captured = {}
+
+        def make(params):
+            captured["params"] = params
+            return fake_ydl
+
+        with patch("ytdl.install_socket_guard"), \
+                patch.object(ytdl.yt_dlp.utils, "download_range_func", MagicMock(), create=True), \
+                patch.object(dl, "_make_youtube_dl", side_effect=make):
+            dl._download()
+        return captured["params"], fake_ydl, events
+
+    def test_clipped_download_reports_ffmpeg_progress_and_cleans_up(self):
+        params, fake_ydl, events = self._run_download(10.0, 40.0)
+
+        flag, target = params["external_downloader_args"]["ffmpeg_i1"]
+        self.assertEqual(flag, "-progress")
+        self.assertFalse(os.path.exists(target.removeprefix("file:")))
+        self.assertEqual(params["progress_hooks"][0].__name__, "on_status")
+        self.assertEqual(len(params["progress_hooks"]), 2)
+        armer, = fake_ydl.add_post_processor.call_args.args
+        self.assertIsInstance(armer, _ClipProgressArmer)
+        self.assertEqual(fake_ydl.add_post_processor.call_args.kwargs, {"when": "before_dl"})
+        self.assertEqual(events[-1], {"status": "finished"})
+
+    def test_unclipped_download_is_untouched(self):
+        params, fake_ydl, events = self._run_download()
+
+        self.assertNotIn("external_downloader_args", params)
+        self.assertEqual(len(params["progress_hooks"]), 1)
+        fake_ydl.add_post_processor.assert_not_called()
+        self.assertEqual(events[-1], {"status": "finished"})
 
 
 class CancelProcessGroupTests(unittest.TestCase):

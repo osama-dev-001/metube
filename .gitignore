@@ -52,3 +52,7 @@ pending*
 
 __pycache__
 .venv
+
+# local data - personal downloads and download history, never commit
+/downloads/
+/state/

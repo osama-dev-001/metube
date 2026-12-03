@@ -5,9 +5,9 @@ import { Observable, OperatorFunction, Subject, Subscription, from, map, merge, 
 import { FormsModule } from '@angular/forms';
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { FontAwesomeModule } from '@fortawesome/angular-fontawesome';
-import { NgbModule, NgbTypeahead } from '@ng-bootstrap/ng-bootstrap';
+import { NgbModal, NgbModule, NgbTypeahead } from '@ng-bootstrap/ng-bootstrap';
 import { NgSelectModule } from '@ng-select/ng-select';
-import { faTrashAlt, faCheckCircle, faTimesCircle, faRedoAlt, faSun, faMoon, faCheck, faCircleHalfStroke, faDownload, faExternalLinkAlt, faFileImport, faFileExport, faCopy, faClock, faTachometerAlt, faSortAmountDown, faSortAmountUp, faChevronRight, faChevronDown, faUpload, faPause, faPlay, faShareNodes } from '@fortawesome/free-solid-svg-icons';
+import { faTrashAlt, faCheckCircle, faTimesCircle, faRedoAlt, faSun, faMoon, faCheck, faCircleHalfStroke, faDownload, faExternalLinkAlt, faFileImport, faFileExport, faCopy, faClock, faTachometerAlt, faSortAmountDown, faSortAmountUp, faChevronRight, faChevronDown, faUpload, faPause, faPlay, faShareNodes, faEye } from '@fortawesome/free-solid-svg-icons';
 import { faGithub } from '@fortawesome/free-brands-svg-icons';
 import { CookieService } from 'ngx-cookie-service';
 import { AddDownloadPayload, DownloadsService } from './services/downloads.service';
@@ -34,7 +34,7 @@ import {
   State,
 } from './interfaces';
 import { EtaPipe, SpeedPipe, FileSizePipe } from './pipes';
-import { SelectAllCheckboxComponent, ItemCheckboxComponent, ToastContainerComponent } from './components/';
+import { SelectAllCheckboxComponent, ItemCheckboxComponent, ToastContainerComponent, PreviewModalComponent, PreviewModalResult } from './components/';
 
 @Component({
   selector: 'app-root',
@@ -67,6 +67,7 @@ export class App implements AfterViewInit, OnInit, OnDestroy {
   private http = inject(HttpClient);
   private cdr = inject(ChangeDetectorRef);
   private destroyRef = inject(DestroyRef);
+  private modalService = inject(NgbModal);
 
   addUrl!: string;
   downloadTypes: Option[] = DOWNLOAD_TYPES;
@@ -180,6 +181,7 @@ export class App implements AfterViewInit, OnInit, OnDestroy {
   faCheck = faCheck;
   faCircleHalfStroke = faCircleHalfStroke;
   faDownload = faDownload;
+  faEye = faEye;
   faExternalLinkAlt = faExternalLinkAlt;
   faFileImport = faFileImport;
   faFileExport = faFileExport;
@@ -1069,6 +1071,26 @@ export class App implements AfterViewInit, OnInit, OnDestroy {
       clipStart: overrides.clipStart ?? this.clipStart,
       clipEnd: overrides.clipEnd ?? this.clipEnd,
     };
+  }
+
+  previewDownload() {
+    const url = this.addUrl?.trim();
+    if (!url) {
+      this.toasts.error('Enter a URL first');
+      return;
+    }
+    const modalRef = this.modalService.open(PreviewModalComponent, { size: 'lg', centered: true });
+    modalRef.componentInstance.url = url;
+    modalRef.componentInstance.clipStart = this.clipStart;
+    modalRef.componentInstance.clipEnd = this.clipEnd;
+    modalRef.result.then((res: PreviewModalResult) => {
+      this.addDownload({
+        url,
+        quality: res.quality ?? this.quality,
+        clipStart: res.clipStart,
+        clipEnd: res.clipEnd,
+      });
+    }).catch(() => { /* dismissed via Cancel/X/backdrop - no-op */ });
   }
 
   addDownload(overrides: Partial<AddDownloadPayload> = {}) {

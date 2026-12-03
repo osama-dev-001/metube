@@ -15,6 +15,8 @@ import logging
 import re
 import signal
 import sys
+import tempfile
+import threading
 import types
 from typing import Any, Optional
 
@@ -362,6 +364,10 @@ class DownloadInfo:
         self.status = "pending"
         self.size = None
         self.timestamp = time.time_ns()
+        # Unique per attempt (unlike url, which repeats across re-downloads at a
+        # different quality) so the completed-downloads history can keep every
+        # attempt as its own row instead of the latest overwriting the rest.
+        self.entry_key = f"{url}#{self.timestamp}"
         self.error = error
         # Strip non-pickleable values (generators, iterators, locks, etc.) for shelve
         self.entry = _sanitize_entry_for_pickle(entry) if entry is not None else None
@@ -472,6 +478,7 @@ _PERSISTED_DOWNLOAD_FIELDS = (
     "id",
     "title",
     "url",
+    "entry_key",
     "quality",
     "download_type",
     "codec",
@@ -497,6 +504,93 @@ _PERSISTED_DOWNLOAD_FIELDS = (
     "size",
     "chapter_files",
 )
+
+
+_PROBE_HEIGHT_BUCKETS = (2160, 1440, 1080, 720, 480, 360, 240, 144)
+
+
+def _format_effective_size(fmt: dict, duration: Optional[float]) -> tuple[Optional[int], bool]:
+    """Returns (size_bytes, is_estimate). Falls back to bitrate*duration, matching
+    the approximation yt-dlp itself uses in its ``-F`` table when a site doesn't
+    report an exact size up front."""
+    size = fmt.get('filesize') or fmt.get('filesize_approx')
+    if size:
+        return int(size), False
+    tbr = fmt.get('tbr')
+    if tbr and duration:
+        return int(tbr * 1000 / 8 * duration), True
+    return None, True
+
+
+def _quality_dimension(fmt: dict) -> Optional[int]:
+    """The conventional 'Xp' quality tier is the shorter side, not literally
+    ``height`` - for portrait/vertical video some extractors (e.g. PornHub)
+    report ``height`` as the *longer* side (e.g. a "720p" vertical stream is
+    width=720, height=1280). Using min(width, height) matches the intuitive
+    label for both orientations; for ordinary landscape video height already
+    is the shorter side, so this is a no-op there."""
+    height = fmt.get('height')
+    width = fmt.get('width')
+    if height and width:
+        return min(height, width)
+    return height
+
+
+def _best_audio_format(formats: list, duration: Optional[float]) -> Optional[dict]:
+    audio_formats = [
+        f for f in formats
+        if f.get('vcodec') in (None, 'none') and f.get('acodec') not in (None, 'none')
+    ]
+    if not audio_formats:
+        return None
+    best = max(audio_formats, key=lambda f: f.get('abr') or f.get('tbr') or 0)
+    size, is_estimate = _format_effective_size(best, duration)
+    return {
+        'format_id': best.get('format_id'),
+        'ext': best.get('ext'),
+        'size': size,
+        'is_estimate': is_estimate,
+    }
+
+
+def _summarize_probe_info(info: dict) -> dict:
+    """Build a compact, size-annotated quality list from a yt-dlp info-dict for the
+    pre-download preview. Only ever reads metadata already extracted by yt-dlp
+    (no additional network calls)."""
+    duration = info.get('duration')
+    formats = info.get('formats')
+    if not formats:
+        # Direct file / single-format extractors (e.g. a raw video URL) don't
+        # always populate 'formats' - the top-level info dict IS the format.
+        formats = [info] if info.get('url') else []
+    best_audio = _best_audio_format(formats, duration)
+    qualities = []
+    for height in _PROBE_HEIGHT_BUCKETS:
+        candidates = [f for f in formats if _quality_dimension(f) == height and f.get('vcodec') not in (None, 'none')]
+        if not candidates:
+            continue
+        best = max(candidates, key=lambda f: f.get('tbr') or f.get('vbr') or 0)
+        size, is_estimate = _format_effective_size(best, duration)
+        if best.get('acodec') in (None, 'none') and best_audio and best_audio['size'] and size:
+            size += best_audio['size']
+            is_estimate = is_estimate or best_audio['is_estimate']
+        qualities.append({
+            'height': height,
+            'label': f'{height}p',
+            'format_id': best.get('format_id'),
+            'ext': best.get('ext'),
+            'size': size,
+            'is_estimate': is_estimate,
+        })
+    return {
+        'title': info.get('title'),
+        'uploader': info.get('uploader') or info.get('channel'),
+        'duration': duration,
+        'thumbnail': info.get('thumbnail'),
+        'webpage_url': info.get('webpage_url') or info.get('url'),
+        'qualities': qualities,
+        'audio': best_audio,
+    }
 
 
 def _short_title_for_failed_url(url: str) -> str:
@@ -560,6 +654,211 @@ def _download_info_from_record(record: dict[str, Any]) -> DownloadInfo:
     if not hasattr(info, "error"):
         info.error = None
     return info
+
+
+def _int_or_none(value: Any) -> Optional[int]:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _parse_ffmpeg_progress(text: str) -> Optional[dict[str, str]]:
+    """Return the last complete key=value block of ffmpeg ``-progress`` output.
+
+    ffmpeg appends one block per report, each terminated by a
+    ``progress=continue`` (or, on exit, ``progress=end``) line. *text* may be
+    only the tail of the file, so the first line can be a fragment and the
+    final block can still be mid-write; both are skipped.
+    """
+    lines = text.splitlines()
+    ends = [i for i, line in enumerate(lines) if line.startswith('progress=')]
+    if not ends:
+        return None
+    first = ends[-2] + 1 if len(ends) > 1 else 0
+    block = {}
+    for line in lines[first:ends[-1] + 1]:
+        key, sep, value = line.partition('=')
+        if sep:
+            block[key.strip()] = value.strip()
+    return block
+
+
+class _ClipProgressReporter:
+    """Live progress for clipped (``download_ranges``) downloads.
+
+    yt-dlp hands clipped downloads to ffmpeg (FFmpegFD), which fires no
+    progress hooks until it exits, so the queue showed an indeterminate
+    'preparing' bar for the whole download. This asks ffmpeg for its
+    machine-readable ``-progress`` report in a temp file (through the
+    ``ffmpeg_i1`` downloader-args slot; ``-progress`` is a global option, which
+    ffmpeg accepts anywhere on its command line) and polls it from a
+    background thread, turning each report into the same 'downloading' status
+    dict yt-dlp's native downloaders emit. Position within the clip drives the
+    percentage, so it is accurate even though the final size isn't known.
+
+    Runs entirely inside the download's child process. Reporting is
+    best-effort: failures are logged and never affect the download itself.
+    """
+
+    POLL_SECONDS = 1.0
+    _TAIL_BYTES = 4096
+    _RATE_WINDOW_SECONDS = 10.0
+
+    def __init__(self, emit):
+        self._emit = emit
+        fd, self.path = tempfile.mkstemp(prefix='metube-ffmpeg-progress-', suffix='.txt')
+        os.close(fd)
+        self._lock = threading.Lock()
+        self._armed = False
+        self._clip_seconds = None
+        self._samples = collections.deque()
+        self._closed = threading.Event()
+        self._thread = threading.Thread(target=self._run, name='clip-progress', daemon=True)
+
+    def install(self, ytdl_params: dict) -> bool:
+        """Route ffmpeg's progress report to our file, keeping any user args.
+
+        yt-dlp uses the first of ``ffmpeg_i1`` / ``ffmpeg_i`` that is set for
+        the first input, so a user's ``ffmpeg_i`` args are carried into the
+        ``ffmpeg_i1`` entry rather than shadowed by it.
+        """
+        existing = ytdl_params.get('external_downloader_args')
+        if existing is None:
+            existing = {}
+        elif not isinstance(existing, dict):
+            return False  # legacy list form: leave the user's setting alone
+        base = existing.get('ffmpeg_i1')
+        if base is None:
+            base = existing.get('ffmpeg_i')
+        if base is not None and not isinstance(base, (list, tuple)):
+            return False
+        ytdl_params['external_downloader_args'] = {
+            **existing,
+            'ffmpeg_i1': [*(base or []), '-progress', 'file:' + self.path],
+        }
+        return True
+
+    def start(self):
+        self._thread.start()
+
+    def arm(self, info: dict):
+        """Called just before ffmpeg starts, with yt-dlp's resolved section bounds."""
+        start = info.get('section_start') or 0
+        end = info.get('section_end')
+        if end:
+            clip = end - start
+        elif info.get('duration'):
+            clip = info['duration'] - start  # open-ended clip runs to the end
+        else:
+            clip = None
+        with self._lock:
+            # Discard a previous entry's report so it can't be replayed
+            # before this entry's ffmpeg truncates the file.
+            with open(self.path, 'w'):
+                pass
+            self._clip_seconds = clip if clip and clip > 0 else None
+            self._samples.clear()
+            self._armed = True
+
+    def disarm(self):
+        with self._lock:
+            self._armed = False
+
+    def on_status(self, st: dict):
+        """yt-dlp progress hook, ordered before MeTube's own. Stops reporting
+        before a 'finished'/'error' status is forwarded, so a late poll can't
+        flip the item back to 'downloading'."""
+        if st.get('status') in ('finished', 'error'):
+            self.disarm()
+
+    def close(self):
+        self.disarm()
+        self._closed.set()
+        if self._thread.is_alive():
+            self._thread.join(timeout=5)
+        try:
+            os.remove(self.path)
+        except OSError:
+            pass
+
+    def _run(self):
+        while not self._closed.wait(self.POLL_SECONDS):
+            try:
+                self._poll()
+            except Exception as exc:
+                log.debug(f"Clip progress poll failed: {exc}")
+
+    def _poll(self):
+        try:
+            with open(self.path, 'rb') as f:
+                f.seek(0, os.SEEK_END)
+                f.seek(max(0, f.tell() - self._TAIL_BYTES))
+                tail = f.read().decode('utf-8', 'replace')
+        except OSError:
+            return
+        report = _parse_ffmpeg_progress(tail)
+        if report is None:
+            return
+        with self._lock:
+            if not self._armed:
+                return
+            status = self._to_status(report, time.monotonic())
+            if status is not None:
+                self._emit(status)
+
+    def _to_status(self, report: dict[str, str], now: float) -> Optional[dict]:
+        clip = self._clip_seconds
+        if not clip:
+            return None  # no length to measure against: keep the indeterminate bar
+        if report.get('progress') == 'end':
+            return None  # ffmpeg is done; yt-dlp's own 'finished' follows
+        out_us = _int_or_none(report.get('out_time_us'))
+        if out_us is None:
+            # Older ffmpeg only has out_time_ms, which is also microseconds.
+            out_us = _int_or_none(report.get('out_time_ms'))
+        size = _int_or_none(report.get('total_size'))
+        if not out_us or out_us <= 0 or not size or size <= 0:
+            return None  # 'N/A' until the first packets are written
+        position = out_us / 1_000_000
+
+        self._samples.append((now, size, position))
+        while len(self._samples) > 2 and now - self._samples[0][0] > self._RATE_WINDOW_SECONDS:
+            self._samples.popleft()
+        then, size_then, position_then = self._samples[0]
+        elapsed = now - then
+        speed = (size - size_then) / elapsed if elapsed > 0 else None
+
+        # Clip seconds fetched per wall-clock second; ffmpeg's own since-start
+        # average ("1.8x") covers the first tick.
+        rate = (position - position_then) / elapsed if elapsed > 0 else None
+        if not rate:
+            try:
+                rate = float(report.get('speed', '').rstrip('x'))
+            except ValueError:
+                rate = None
+        return {
+            'status': 'downloading',
+            'downloaded_bytes': size,
+            # Never claim 100% before ffmpeg actually exits.
+            'total_bytes_estimate': size / min(position / clip, 0.999),
+            'speed': speed,
+            'eta': round(max(clip - position, 0) / rate) if rate and rate > 0 else None,
+        }
+
+
+class _ClipProgressArmer(PostProcessor):
+    """``before_dl`` hook that hands each entry's resolved section bounds to
+    the reporter just before ffmpeg starts."""
+
+    def __init__(self, downloader, reporter):
+        super().__init__(downloader)
+        self._reporter = reporter
+
+    def run(self, info):
+        self._reporter.arm(info)
+        return [], info
+
 
 class Download:
     manager = None
@@ -630,6 +929,21 @@ class Download:
             )})
 
         return put_status
+
+    @staticmethod
+    def _setup_clip_progress(ytdl_params, put_status):
+        """Attach a _ClipProgressReporter to a clipped download's params, or
+        return None (download proceeds, just without live progress)."""
+        try:
+            reporter = _ClipProgressReporter(put_status)
+        except OSError as exc:
+            log.warning(f"Live progress unavailable for clipped download: {exc}")
+            return None
+        if not reporter.install(ytdl_params):
+            reporter.close()
+            return None
+        ytdl_params['progress_hooks'] = [reporter.on_status, *(ytdl_params.get('progress_hooks') or [])]
+        return reporter
 
     def _make_youtube_dl(self, params):
         ydl = _ConfinedYoutubeDL(
@@ -721,6 +1035,7 @@ class Download:
 
             clip_start = getattr(self.info, 'clip_start', None)
             clip_end = getattr(self.info, 'clip_end', None)
+            clip_progress = None
             if clip_start is not None or clip_end is not None:
                 start = float(clip_start) if clip_start is not None else 0.0
                 end = float(clip_end) if clip_end is not None else float('inf')
@@ -728,8 +1043,17 @@ class Download:
                     None,
                     [(start, end)],
                 )
+                clip_progress = self._setup_clip_progress(ytdl_params, put_status)
 
-            ret = self._make_youtube_dl(ytdl_params).download([self.info.url])
+            try:
+                ydl = self._make_youtube_dl(ytdl_params)
+                if clip_progress is not None:
+                    ydl.add_post_processor(_ClipProgressArmer(ydl, clip_progress), when='before_dl')
+                    clip_progress.start()
+                ret = ydl.download([self.info.url])
+            finally:
+                if clip_progress is not None:
+                    clip_progress.close()
             self.status_queue.put({'status': 'finished' if ret == 0 else 'error'})
             log.info(f"Finished download for: {self.info.title}")
         except yt_dlp.utils.YoutubeDLError as exc:
@@ -914,7 +1238,7 @@ class Download:
             await self.notifier.updated(self.info)
 
 class PersistentQueue:
-    def __init__(self, name, path):
+    def __init__(self, name, path, key_fn=None):
         self.identifier = name
         pdir = os.path.dirname(path)
         if pdir and not os.path.isdir(pdir):
@@ -923,6 +1247,10 @@ class PersistentQueue:
         self.path = f"{path}.json"
         self.store = AtomicJsonStore(self.path, kind=f"persistent_queue:{name}")
         self.dict = OrderedDict()
+        # Defaults to keying by URL (queue/pending: at most one active entry per
+        # URL). The completed store overrides this with entry_key so repeated
+        # downloads of the same URL each keep their own history row.
+        self.key_fn = key_fn or (lambda v: v.info.url)
 
     def load(self):
         for k, v in self.saved_items():
@@ -1002,7 +1330,7 @@ class PersistentQueue:
         return items
 
     def put(self, value):
-        key = value.info.url
+        key = self.key_fn(value)
         old = self.dict.get(key)
         self.dict[key] = value
         try:
@@ -1032,7 +1360,7 @@ class DownloadQueue:
         self.config = config
         self.notifier = notifier
         self.queue = PersistentQueue("queue", self.config.STATE_DIR + '/queue')
-        self.done = PersistentQueue("completed", self.config.STATE_DIR + '/completed')
+        self.done = PersistentQueue("completed", self.config.STATE_DIR + '/completed', key_fn=lambda v: v.info.entry_key)
         self.pending = PersistentQueue("pending", self.config.STATE_DIR + '/pending')
         self.active_downloads = set()
         self.semaphore = asyncio.Semaphore(int(self.config.MAX_CONCURRENT_DOWNLOADS))
@@ -1275,15 +1603,15 @@ class DownloadQueue:
                 if clear_after > 0:
                     # bg_tasks.create_task already logs unexpected task failures.
                     bg_tasks.create_task(
-                        self.__auto_clear_after_delay(download.info.url, clear_after),
+                        self.__auto_clear_after_delay(download.info.entry_key, clear_after),
                         name="auto_clear",
                     )
 
-    async def __auto_clear_after_delay(self, url, delay_seconds):
+    async def __auto_clear_after_delay(self, key, delay_seconds):
         await asyncio.sleep(delay_seconds)
-        if self.done.exists(url):
-            log.debug(f'Auto-clearing completed download: {url}')
-            await self.clear([url])
+        if self.done.exists(key):
+            log.debug(f'Auto-clearing completed download: {key}')
+            await self.clear([key])
 
     def _build_ytdl_options(self, ytdl_options_presets=None, ytdl_options_overrides=None):
         """Merge global options, presets (in order), and per-download overrides."""
@@ -1315,6 +1643,46 @@ class DownloadQueue:
         if imp is not None:
             params['impersonate'] = yt_dlp.networking.impersonate.ImpersonateTarget.from_str(imp)
         return yt_dlp.YoutubeDL(params=params).extract_info(url, download=False)
+
+    def __probe_extract_info(self, url, ytdl_options_presets=None, ytdl_options_overrides=None):
+        # Unlike __extract_info (used by add()), extract_flat is NOT set here:
+        # the preview needs the real 'formats' list (with filesize/height/etc.)
+        # rather than the flattened stub yt-dlp returns for fast playlist listing.
+        debug_logging = logging.getLogger().isEnabledFor(logging.DEBUG)
+        user_opts = self._build_ytdl_options(ytdl_options_presets, ytdl_options_overrides)
+        params = {
+            **user_opts,
+            'quiet': not debug_logging,
+            'verbose': debug_logging,
+            'no_color': True,
+            'ignore_no_formats_error': True,
+            'noplaylist': True,
+            'paths': {"home": self.config.DOWNLOAD_DIR, "temp": self.config.TEMP_DIR},
+        }
+        imp = user_opts.get('impersonate')
+        if imp is not None:
+            params['impersonate'] = yt_dlp.networking.impersonate.ImpersonateTarget.from_str(imp)
+        return yt_dlp.YoutubeDL(params=params).extract_info(url, download=False)
+
+    async def probe(self, url, ytdl_options_presets=None, ytdl_options_overrides=None):
+        """Fetch title/duration/thumbnail/per-quality size estimates for a URL
+        without downloading or queuing anything."""
+        url_error = await asyncio.get_running_loop().run_in_executor(
+            None, partial(validate_url, url, allow_private=self.config.ALLOW_PRIVATE_ADDRESSES))
+        if url_error is not None:
+            return {'status': 'error', 'msg': url_error}
+        try:
+            info = await asyncio.get_running_loop().run_in_executor(
+                None,
+                partial(self.__probe_extract_info, url, ytdl_options_presets, ytdl_options_overrides),
+            )
+        except yt_dlp.utils.YoutubeDLError as exc:
+            return {'status': 'error', 'msg': str(exc)}
+        if info is None:
+            return {'status': 'error', 'msg': 'Could not extract any information for this URL'}
+        if info.get('_type') not in (None, 'video'):
+            return {'status': 'error', 'msg': 'Preview is only supported for single videos, not playlists or channels'}
+        return {'status': 'ok', **_summarize_probe_info(info)}
 
     def __calc_download_path(self, download_type, folder):
         base_directory = self.config.AUDIO_DOWNLOAD_DIR if download_type == 'audio' else self.config.DOWNLOAD_DIR

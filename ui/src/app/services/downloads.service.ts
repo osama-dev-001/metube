@@ -1,9 +1,9 @@
 import { inject, Injectable } from '@angular/core';
 import { HttpClient, HttpErrorResponse } from '@angular/common/http';
-import { of, Subject } from 'rxjs';
+import { Observable, of, Subject } from 'rxjs';
 import { catchError } from 'rxjs/operators';
 import { MeTubeSocket } from './metube-socket.service';
-import { Download, Status, State } from '../interfaces';
+import { Download, Status, State, ProbeResult } from '../interfaces';
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 
 export interface AddDownloadPayload {
@@ -85,7 +85,9 @@ export class DownloadsService {
     .subscribe((strdata: string) => {
       const data: Download = JSON.parse(strdata);
       this.queue.delete(data.url);
-      this.done.set(data.url, data);
+      // Keyed by entry_key, not url: repeated downloads of the same URL (e.g. a
+      // different quality) each get their own row instead of overwriting the last.
+      this.done.set(data.entry_key ?? data.url, data);
       this.queueChanged.next();
       this.doneChanged.next();
     });
@@ -163,6 +165,12 @@ export class DownloadsService {
     );
   }
 
+  public probe(url: string) {
+    return this.http.post<ProbeResult>('probe', { url }).pipe(
+      catchError((err: HttpErrorResponse) => this.handleHTTPError(err) as Observable<ProbeResult>)
+    );
+  }
+
   public getPresets() {
     return this.http.get<{ presets: string[] }>('presets').pipe(
       catchError(() => of({ presets: [] }))
@@ -205,13 +213,15 @@ export class DownloadsService {
 
   public startByFilter(where: State, filter: (dl: Download) => boolean) {
     const ids: string[] = [];
-    this[where].forEach((dl: Download) => { if (filter(dl)) ids.push(dl.url) });
+    // Use the map's own key (url for queue/pending, entry_key for done) rather
+    // than dl.url, since done entries for the same source URL are no longer 1:1.
+    this[where].forEach((dl: Download, key: string) => { if (filter(dl)) ids.push(key) });
     return this.startById(ids);
   }
 
   public delByFilter(where: State, filter: (dl: Download) => boolean) {
     const ids: string[] = [];
-    this[where].forEach((dl: Download) => { if (filter(dl)) ids.push(dl.url) });
+    this[where].forEach((dl: Download, key: string) => { if (filter(dl)) ids.push(key) });
     return this.delById(where, ids);
   }
   public cancelAdd() {

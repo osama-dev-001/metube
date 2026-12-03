@@ -880,6 +880,25 @@ async def add(request):
     return web.Response(text=serializer.encode(status))
 
 
+@routes.post(config.URL_PREFIX + 'probe')
+async def probe(request):
+    post = await _read_json_request(request)
+    url = post.get('url')
+    if not url:
+        raise web.HTTPBadRequest(reason="missing 'url'")
+    url = str(url).strip()
+    ytdl_options_presets = _parse_ytdl_options_presets(post)
+    for preset_name in ytdl_options_presets:
+        if preset_name not in config.YTDL_OPTIONS_PRESETS:
+            raise web.HTTPBadRequest(reason='ytdl_options_presets must only contain configured preset names')
+    ytdl_options_overrides = _parse_ytdl_options_overrides(
+        post.get('ytdl_options_overrides'),
+        enabled=config.ALLOW_YTDL_OPTIONS_OVERRIDES,
+    )
+    result = await dqueue.probe(url, ytdl_options_presets, ytdl_options_overrides)
+    return web.Response(text=serializer.encode(result), content_type='application/json')
+
+
 @routes.get(config.URL_PREFIX + 'presets')
 async def presets(request):
     return web.Response(
